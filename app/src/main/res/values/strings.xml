@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kerkenez Display</string>
+    <string name="ready_service_channel">Display Readiness</string>
+    <string name="ready_service_title">Ready for PC Connections</string>
+    <string name="ready_service_text">Listening for paired Kerkenez Connect PCs</string>
+</resources>
