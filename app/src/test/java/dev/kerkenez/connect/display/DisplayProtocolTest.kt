@@ -7,8 +7,11 @@ import dev.kerkenez.connect.display.protocol.InputPacketType
 import dev.kerkenez.connect.display.protocol.PenInputAction
 import dev.kerkenez.connect.display.protocol.VideoPacketFlags
 import dev.kerkenez.connect.display.protocol.VideoPacketType
+import dev.kerkenez.connect.display.video.VideoFrameGate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -89,5 +92,47 @@ class DisplayProtocolTest {
         assertEquals("192.168.1.20", data.ip)
         assertEquals(1760, data.port)
         assertEquals("654321", data.pin)
+    }
+
+    @Test
+    fun videoFrameGateDropsOrphanPFramesUntilKeyframeAndAvoidsSpuriousGapOnKeyframe() {
+        val gate = VideoFrameGate()
+
+        // Normal initial keyframe + P-frame
+        val d0 = gate.evaluate(seq = 1, isKeyframe = true)
+        assertTrue(d0.shouldDecode)
+        assertFalse(d0.requeueCodecConfig)
+        val d1 = gate.evaluate(seq = 2, isKeyframe = false)
+        assertTrue(d1.shouldDecode)
+
+        // Sequence gap on P-frame sets awaitingKeyframe and drops orphan
+        val dGap = gate.evaluate(seq = 5, isKeyframe = false)
+        assertFalse(dGap.shouldDecode)
+        assertEquals("seq_gap", dGap.keyFrameReason)
+        assertTrue(gate.isAwaitingKeyframe())
+
+        // Subsequent P-frames stay dropped until keyframe arrives
+        val dOrphan = gate.evaluate(seq = 6, isKeyframe = false)
+        assertFalse(dOrphan.shouldDecode)
+        assertEquals("awaiting_keyframe", dOrphan.keyFrameReason)
+
+        // Fresh keyframe clears gate and requests codec config requeue
+        val dKey = gate.evaluate(seq = 10, isKeyframe = true)
+        assertTrue(dKey.shouldDecode)
+        assertTrue(dKey.requeueCodecConfig)
+        assertNull(dKey.keyFrameReason)
+        assertFalse(gate.isAwaitingKeyframe())
+
+        // Keyframe directly after a seq gap does NOT spuriously request another keyframe
+        val dKeyAfterGap = gate.evaluate(seq = 20, isKeyframe = true)
+        assertTrue(dKeyAfterGap.shouldDecode)
+        assertNull(dKeyAfterGap.keyFrameReason)
+        assertFalse(gate.isAwaitingKeyframe())
+
+        // Transport loss sets awaitingKeyframe and blocks P-frame
+        gate.onTransportLoss()
+        val dAfterLoss = gate.evaluate(seq = 21, isKeyframe = false)
+        assertFalse(dAfterLoss.shouldDecode)
+        assertTrue(gate.isAwaitingKeyframe())
     }
 }

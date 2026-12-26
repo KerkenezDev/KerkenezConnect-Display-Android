@@ -437,6 +437,7 @@ class MainActivity : AppCompatActivity() {
                 val reqHz = prefs.requestedRefreshHz.takeIf { it in panel.supportedRefreshRatesHz }
                     ?: panel.supportedRefreshRatesHz.first()
                 val scale = prefs.dpiScalePercent.takeIf { it >= 100 } ?: panel.recommendedScalePercent
+                val explicitScale = prefs.dpiScalePercent >= 100
                 val codecs = buildList {
                     if (panel.supportsHevc && prefs.preferredCodec != "h264") add("hevc")
                     add("h264")
@@ -451,6 +452,7 @@ class MainActivity : AppCompatActivity() {
                     put("panelHeight", panel.landscapeHeight)
                     put("panelDensityDpi", panel.densityDpi)
                     put("recommendedScalePercent", scale)
+                    put("dpiScaleExplicit", explicitScale)
                     put("orientation", if (reqW >= reqH) "landscape" else "portrait")
                     put("supportedCodecs", DisplayProtocolCodec.jsonStringArray(codecs))
                     put("supportedVideoTransports", DisplayProtocolCodec.jsonStringArray(listOf("udp", "tcp")))

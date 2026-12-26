@@ -41,7 +41,7 @@ class VideoDecoderPipeline(
     private var thread: Thread? = null
     private var outputThread: Thread? = null
     private var codec: MediaCodec? = null
-    private var lastVideoSeq: Long = -1
+    private val frameGate = VideoFrameGate()
     private var lastKeyFrameRequestMs: Long = 0
     private var cachedConfig: ByteArray? = null
 
@@ -233,12 +233,14 @@ class VideoDecoderPipeline(
                 val single = recvBuf.copyOfRange(DisplayProtocolCodec.UDP_VIDEO_HEADER_SIZE, len)
                 if (hdr.type == VideoPacketType.VIDEO_FRAME && asmSeq >= 0 && hdr.frameSeq > asmSeq) {
                     resetAssembly()
+                    frameGate.onTransportLoss()
                     requestKeyFrameThrottled("udp_loss")
                 }
                 dispatchPacket(hdr.type, hdr.flags, hdr.frameSeq, hdr.timestampUs, single)
             } else {
                 if (asmSeq != hdr.frameSeq) {
                     if (asmSeq >= 0 && asmReceived < asmFragCount && asmType == VideoPacketType.VIDEO_FRAME) {
+                        frameGate.onTransportLoss()
                         requestKeyFrameThrottled("udp_loss")
                     }
                     asmSeq = hdr.frameSeq
@@ -324,26 +326,38 @@ class VideoDecoderPipeline(
 
             VideoPacketType.CODEC_CONFIG -> {
                 cachedConfig = payload
-                queueToDecoder(payload, tsUs, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                queueToDecoder(payload, tsUs, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, isCritical = true)
             }
 
             VideoPacketType.VIDEO_FRAME -> {
-                if (lastVideoSeq >= 0 && seq > lastVideoSeq + 1) {
-                    requestKeyFrameThrottled("seq_gap")
-                }
-                lastVideoSeq = seq
-
                 val isKey = (flags and VideoPacketFlags.KEYFRAME) != 0
+                val decision = frameGate.evaluate(seq, isKey)
+                if (!decision.shouldDecode) {
+                    decision.keyFrameReason?.let { requestKeyFrameThrottled(it) }
+                    return
+                }
+                if (decision.requeueCodecConfig) {
+                    cachedConfig?.let { cfg ->
+                        queueToDecoder(cfg, tsUs, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, isCritical = true)
+                    }
+                }
                 val mcFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                queueToDecoder(payload, tsUs, mcFlags)
+                queueToDecoder(payload, tsUs, mcFlags, isCritical = isKey)
             }
         }
     }
 
-    private fun queueToDecoder(data: ByteArray, ptsUs: Long, flags: Int) {
+    private fun queueToDecoder(data: ByteArray, ptsUs: Long, flags: Int, isCritical: Boolean) {
         val dec = codec ?: return
         try {
-            val inIdx = dec.dequeueInputBuffer(8_000L)
+            val attempts = if (isCritical) 4 else 1
+            val timeoutUs = if (isCritical) 15_000L else 16_000L
+            var inIdx = -1
+            for (attempt in 0 until attempts) {
+                if (!running.get()) return
+                inIdx = dec.dequeueInputBuffer(timeoutUs)
+                if (inIdx >= 0) break
+            }
             if (inIdx >= 0) {
                 val buf = dec.getInputBuffer(inIdx) ?: return
                 buf.clear()
@@ -352,12 +366,18 @@ class VideoDecoderPipeline(
                     dec.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
                 } else {
                     dec.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
-                    onRequestKeyFrame("oversize")
+                    frameGate.onTransportLoss()
+                    requestKeyFrameThrottled("oversize")
                 }
+            } else {
+                // Never silently drop a frame without triggering keyframe recovery
+                frameGate.onTransportLoss()
+                requestKeyFrameThrottled("input_timeout")
             }
         } catch (e: Exception) {
             Log.w(TAG, "Decode queue error: ${e.message}")
-            onRequestKeyFrame("decode_err")
+            frameGate.onTransportLoss()
+            requestKeyFrameThrottled("decode_err")
         }
     }
 
@@ -399,5 +419,46 @@ class VideoDecoderPipeline(
 
     companion object {
         private const val TAG = "KdispVideo"
+    }
+}
+
+/**
+ * Pure reference-safe frame gate preventing orphan P-frame decoding after sequence gaps,
+ * UDP loss, or input buffer timeouts (KT-204 / KT-214).
+ */
+internal class VideoFrameGate {
+    data class Decision(
+        val shouldDecode: Boolean,
+        val requeueCodecConfig: Boolean = false,
+        val keyFrameReason: String? = null
+    )
+
+    @Volatile private var awaitingKeyframe: Boolean = false
+    private var lastVideoSeq: Long = -1L
+
+    fun isAwaitingKeyframe(): Boolean = awaitingKeyframe
+
+    fun onTransportLoss() {
+        awaitingKeyframe = true
+    }
+
+    fun evaluate(seq: Long, isKeyframe: Boolean): Decision {
+        if (!isKeyframe && lastVideoSeq >= 0L && seq > lastVideoSeq + 1L) {
+            awaitingKeyframe = true
+            lastVideoSeq = seq
+            return Decision(shouldDecode = false, keyFrameReason = "seq_gap")
+        }
+
+        if (awaitingKeyframe && !isKeyframe) {
+            lastVideoSeq = seq
+            return Decision(shouldDecode = false, keyFrameReason = "awaiting_keyframe")
+        }
+
+        val recovering = awaitingKeyframe && isKeyframe
+        if (isKeyframe) {
+            awaitingKeyframe = false
+        }
+        lastVideoSeq = seq
+        return Decision(shouldDecode = true, requeueCodecConfig = recovering)
     }
 }
